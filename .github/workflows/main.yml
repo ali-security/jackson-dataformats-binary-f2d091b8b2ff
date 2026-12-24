@@ -1,20 +1,18 @@
 name: Build and Deploy Snapshot
 on:
-  push:
-    branches: ['2.*']
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
-  pull_request:
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 permissions:
   contents: read
 
 jobs:
   build:
     runs-on: 'ubuntu-24.04'
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -39,22 +37,58 @@ jobs:
         # gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }} # Value of the GPG private key to import
         # gpg-passphrase: MAVEN_GPG_PASSPHRASE # env variable for GPG private key passphrase
     - name: Build
-      run: ./mvnw -B -q -ff -ntp verify
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ./mvnw -B -q -ff -ntp verify -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false
+        else
+          ./mvnw -B -q -ff -ntp verify
+        fi
+    - name: Test results summary
+      if: always()
+      run: |
+        python3 - <<'PY'
+        import glob, xml.etree.ElementTree as ET
+        tot = fail = err = skip = 0
+        skipped = []
+        for f in sorted(glob.glob('*/target/surefire-reports/TEST-*.xml')):
+            r = ET.parse(f).getroot()
+            t, fa, e, sk = (int(r.get(k, 0)) for k in ('tests', 'failures', 'errors', 'skipped'))
+            tot += t; fail += fa; err += e; skip += sk
+            print(f"{f.split('/')[0]}: {r.get('name')}: tests={t} failures={fa} errors={e} skipped={sk}")
+            for tc in r.iter('testcase'):
+                s = tc.find('skipped')
+                if s is not None:
+                    skipped.append(f"SKIPPED {tc.get('classname')}.{tc.get('name')}: {s.get('message') or 'disabled in source (@Disabled/@Ignore)'}")
+        print('\n'.join(skipped))
+        print(f"TOTAL: Tests run: {tot}, Passed: {tot - fail - err - skip}, Failures: {fail}, Errors: {err}, Skipped: {skip}")
+        PY
+    - name: Upload protobuf jar
+      if: ${{ matrix.release_build }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: jackson-dataformat-protobuf
+        path: |
+          protobuf/target/jackson-dataformat-protobuf-*.jar
+          !protobuf/target/*-sources.jar
+          !protobuf/target/*-javadoc.jar
+          !protobuf/target/*-tests.jar
+          !protobuf/target/original-*.jar
+        if-no-files-found: error
     - name: Extract project Maven version
       id: projectVersion
       run: echo "version=$(./mvnw org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate -DforceStdout -Dexpression=project.version -q)" >> $GITHUB_OUTPUT
     - name: Deploy snapshot
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
+      if: false
       env:
         CI_DEPLOY_USERNAME: ${{ secrets.CENTRAL_DEPLOY_USERNAME }}
         CI_DEPLOY_PASSWORD: ${{ secrets.CENTRAL_DEPLOY_PASSWORD }}
         # MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
       run: ./mvnw -B -q -ff -DskipTests -ntp source:jar deploy
     - name: Generate code coverage
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' }}
+      if: false
       run: ./mvnw -B -q -ff -ntp test
     - name: Publish code coverage
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' }}
+      if: false
       uses: codecov/codecov-action@5a1091511ad55cbe89839c7260b706298ca349f7 # v5.5.1
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
